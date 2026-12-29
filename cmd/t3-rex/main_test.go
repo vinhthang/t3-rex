@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -274,6 +275,27 @@ func TestCLI_JSONWorkflowsAndPatchUEK(t *testing.T) {
 	if !strings.Contains(out.String(), `"path"`) {
 		t.Fatalf("unexpected patch-uek --json output: %s", out.String())
 	}
+
+	// 5. patch-uek accepts --json after the path, as documented, and still rejects extra operands.
+	for _, tc := range []struct {
+		args     []string
+		wantCode int
+	}{
+		{[]string{"patch-uek", elfPath, "--json"}, 0},
+		{[]string{"patch-uek", elfPath, "extra"}, 2},
+		{[]string{"patch-uek", elfPath, "--json", "extra"}, 2},
+		{[]string{"patch-uek", elfPath, "--bogus"}, 2},
+		{[]string{"patch-uek", "--json"}, 2},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(tc.args, &out, &errBuf); code != tc.wantCode {
+			t.Fatalf("%v exit=%d, want %d; stderr=%s", tc.args, code, tc.wantCode, errBuf.String())
+		}
+		if tc.wantCode == 0 && !json.Valid(out.Bytes()) {
+			t.Fatalf("%v stdout is not JSON: %s", tc.args, out.String())
+		}
+	}
 }
 
 func TestCLI_SettleBusyForegroundAndAllowlist(t *testing.T) {
@@ -329,5 +351,39 @@ func TestCLI_SettleBusyForegroundAndAllowlist(t *testing.T) {
 	}
 	if closedRes.Action != "closed_window_and_session" {
 		t.Fatalf("unexpected settle allowlist --json: %+v", closedRes)
+	}
+}
+
+// stoppedServerRunner behaves like a stopped local Rex server: it starts unless told not to.
+type stoppedServerRunner struct {
+	*stubCLIRunner
+	started bool
+}
+
+func (s *stoppedServerRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if name == "rex" {
+		if args[0] == "--autostart=false" {
+			return nil, errors.New("no Rex server is running")
+		}
+		s.started = true
+	}
+	return s.stubCLIRunner.Run(ctx, name, args...)
+}
+
+func TestCLI_OpenDryRunNeverStartsServer(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	stub := &stoppedServerRunner{stubCLIRunner: &stubCLIRunner{wtRoot: tmp, commonDir: filepath.Join(tmp, "demo", ".git")}}
+
+	var out, errBuf bytes.Buffer
+	if code := runWithRunner([]string{"open", "--cwd", tmp, "--dry-run", "--json"}, &out, &errBuf, stub); code != 0 {
+		t.Fatalf("open --dry-run exit=%d stderr=%s", code, errBuf.String())
+	}
+	var res bridge.OpenResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if stub.started || res.Action != "dry_run" || len(res.Warnings) != 1 {
+		t.Fatalf("started=%t result=%+v, want a dry_run warning about the stopped server", stub.started, res)
 	}
 }

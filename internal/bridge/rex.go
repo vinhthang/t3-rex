@@ -90,6 +90,12 @@ type BlockProcess struct {
 	Child      *ProcEntry  `json:"child,omitempty"`
 	Foreground *ProcEntry  `json:"foreground,omitempty"`
 	Ancestors  []ProcEntry `json:"ancestors,omitempty"`
+	LastExit   *ProcExit   `json:"last_exit,omitempty"`
+}
+
+// ProcExit is set once the terminal's program has exited, as in a pane kept open afterwards.
+type ProcExit struct {
+	ExitCode int `json:"exit_code"`
 }
 
 func (c *RexClient) run(ctx context.Context, extraGlobal []string, cmdArgs ...string) ([]byte, error) {

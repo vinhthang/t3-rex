@@ -41,6 +41,9 @@ type fakeBlock struct {
 	fgArgv0   string
 	fgScript  string
 	ancestors []bridge.ProcEntry
+
+	processJSON string // raw `process` payload, replacing the synthesized one
+	processErr  error
 }
 
 type fakeSession struct {
@@ -402,6 +405,12 @@ dispatch:
 					"modes":  []any{},
 				})
 			case "process":
+				if blk.processErr != nil {
+					return nil, blk.processErr
+				}
+				if blk.processJSON != "" {
+					return []byte(blk.processJSON), nil
+				}
 				childName := blk.childName
 				if childName == "" {
 					childName = "zsh"

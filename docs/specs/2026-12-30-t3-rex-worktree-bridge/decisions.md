@@ -8,6 +8,8 @@ Governing specification: [spec.md](./spec.md)
 
 `t3-rex` bridges T3 Code worktrees and Rex Server across Linux WireGuard hubs and macOS clients with zero runtime dependencies (Go stdlib only, `CGO_ENABLED=0`, bash + POSIX utilities for host scripts). Two consequential architectural decisions govern the bridge's state model and RPC integration below; ELF64 `PT_NOTE` trimming (`REQ-005`) and preview-by-default host scripts (`REQ-006`) follow directly from Oracle UEK's 4 MiB `fs/binfmt_elf.c` limit and systemd/`launchd` operational constraints.
 
+`open` and `settle` hold an advisory `flock` on `<git-common-dir>/t3-rex.lock` (`REQ-002`, `REQ-003`). Rex 1.0.1's `session.destroy` has no only-if-empty precondition, and AC-003-1 requires destroying empty sessions, so excluding a concurrent `open` is the only way to keep the emptiness check valid until `rex kill`. The file holds no data, so ADR-001's stateless model is unchanged. The lock does not span hosts that share a remote `--server`.
+
 ## ADR-001: Stateless live Rex inspection over an external mapping database
 
 - Governs: REQ-001, REQ-002, REQ-003

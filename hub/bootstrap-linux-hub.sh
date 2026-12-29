@@ -88,8 +88,14 @@ if ! valid_ipv4 "${WG_IP}"; then
   exit 2
 fi
 
-if ! [[ "${T3_PORT}" =~ ^[0-9]+$ ]] || (( T3_PORT < 1 || T3_PORT > 65535 )); then
+# A leading zero would make bash arithmetic parse the port as octal.
+if ! [[ "${T3_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || (( T3_PORT > 65535 )); then
   echo "[bootstrap] error: invalid TCP port: ${T3_PORT}" >&2
+  exit 2
+fi
+
+if [[ "${INSTALL_DIR}" != /* ]]; then
+  echo "[bootstrap] error: --install-dir must be an absolute path: ${INSTALL_DIR}" >&2
   exit 2
 fi
 

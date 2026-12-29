@@ -95,7 +95,8 @@ done
 validate_port() {
   local name="$1"
   local val="$2"
-  if ! [[ "${val}" =~ ^[0-9]+$ ]] || (( val < 1 || val > 65535 )); then
+  # A leading zero would make bash arithmetic parse the port as octal.
+  if ! [[ "${val}" =~ ^[1-9][0-9]{0,4}$ ]] || (( val > 65535 )); then
     echo "[t3-tunnel] error: invalid ${name}: ${val}" >&2
     exit 2
   fi

@@ -16,7 +16,9 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          # go.mod holds the oldest Go we accept, which upstream no longer patches. Build and test with a
+          # supported release; vet's stdversion check still rejects APIs newer than go.mod allows.
+          go-version: stable
           cache: false
 
       - name: Go vet
@@ -29,7 +31,11 @@ jobs:
         run: go run ./cmd/t3-rex --self-test
 
       - name: Shell script syntax check
-        run: bash -n hub/bootstrap-linux-hub.sh macos/t3-hub-tunnel.sh scripts/build-dist.sh
+        # One invocation per file: `bash -n a b` parses only a and passes b as an argument.
+        run: |
+          for script in hub/*.sh macos/*.sh scripts/*.sh; do
+            bash -n "${script}"
+          done
 
       - name: Cross-compile static dist binaries
         run: ./scripts/build-dist.sh

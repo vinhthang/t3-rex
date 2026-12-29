@@ -11,7 +11,10 @@ import (
 	"sync"
 )
 
-const maxBlockProbeConcurrency = 4
+const (
+	maxBlockProbeConcurrency = 4
+	unknownForeground        = "unknown"
+)
 
 // LayoutMode selects the initial pane topology for newly created worktree tabs.
 type LayoutMode string
@@ -120,10 +123,48 @@ func Open(ctx context.Context, client *RexClient, wt WorktreeInfo, opts OpenOpti
 		return OpenResult{}, err
 	}
 
-	res := OpenResult{Worktree: wt}
+	res, err := ensureTab(ctx, client, wt, layout, opts.DryRun)
+	if err != nil || opts.DryRun || opts.NoClientFocus {
+		return res, err
+	}
+
+	clients, err := client.ListGUIClients(ctx)
+	if err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("list GUI clients: %v", err))
+		return res, nil
+	}
+	for _, cid := range clients {
+		supported, checkErr := client.ClientSupportsAction(ctx, cid, "session.select")
+		if checkErr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("inspect client %s actions: %v", cid, checkErr))
+			continue
+		}
+		if !supported {
+			continue
+		}
+		if err := client.SelectClientSession(ctx, cid, res.SessionID, res.WindowID); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("focus client %s: %v", cid, err))
+			continue
+		}
+		res.FocusedClients = append(res.FocusedClients, cid)
+	}
+	return res, nil
+}
+
+// ensureTab finds or creates the worktree's tab, holding the repository lock unless dryRun is set.
+func ensureTab(ctx context.Context, client *RexClient, wt WorktreeInfo, layout LayoutMode, dryRun bool) (res OpenResult, err error) {
+	res = OpenResult{Worktree: wt}
+	if !dryRun {
+		unlock, lockErr := lockRepo(ctx, wt.CommonDir)
+		if lockErr != nil {
+			return res, lockErr
+		}
+		defer func() { err = errors.Join(err, unlock()) }()
+	}
+
 	sessions, err := client.ListSessions(ctx)
 	if err != nil {
-		if opts.DryRun && client.isServerUnavailable(err) {
+		if dryRun && client.isServerUnavailable(err) {
 			res.Action = "dry_run"
 			res.Warnings = append(res.Warnings, "rex server not running (autostart disabled)")
 			return res, nil
@@ -139,7 +180,7 @@ func Open(ctx context.Context, client *RexClient, wt WorktreeInfo, opts OpenOpti
 	var createdFreshTab bool
 	if resolved.matchedSession == nil {
 		res.SessionLabel = resolved.newSessionLabel
-		if opts.DryRun {
+		if dryRun {
 			res.Action = "dry_run"
 			return res, nil
 		}
@@ -158,7 +199,7 @@ func Open(ctx context.Context, client *RexClient, wt WorktreeInfo, opts OpenOpti
 		if resolved.matchedWindow != nil {
 			res.WindowID = resolved.matchedWindow.WindowID
 			res.PrimaryBlockID = firstTerminalBlockID(*resolved.matchedWindow)
-			if opts.DryRun {
+			if dryRun {
 				res.Action = "dry_run"
 				return res, nil
 			}
@@ -167,7 +208,7 @@ func Open(ctx context.Context, client *RexClient, wt WorktreeInfo, opts OpenOpti
 			}
 			res.Action = "focused_window"
 		} else {
-			if opts.DryRun {
+			if dryRun {
 				res.Action = "dry_run"
 				return res, nil
 			}
@@ -194,38 +235,22 @@ func Open(ctx context.Context, client *RexClient, wt WorktreeInfo, opts OpenOpti
 		}
 	}
 
-	if !opts.NoClientFocus {
-		clients, err := client.ListGUIClients(ctx)
-		if err != nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("list GUI clients: %v", err))
-		} else {
-			for _, cid := range clients {
-				supported, checkErr := client.ClientSupportsAction(ctx, cid, "session.select")
-				if checkErr != nil {
-					res.Warnings = append(res.Warnings, fmt.Sprintf("inspect client %s actions: %v", cid, checkErr))
-					continue
-				}
-				if !supported {
-					continue
-				}
-				if err := client.SelectClientSession(ctx, cid, res.SessionID, res.WindowID); err != nil {
-					res.Warnings = append(res.Warnings, fmt.Sprintf("focus client %s: %v", cid, err))
-					continue
-				}
-				res.FocusedClients = append(res.FocusedClients, cid)
-			}
-		}
-	}
-
 	return res, nil
 }
 
 // Settle safely closes the Rex tab matching a settled linked worktree and destroys the session if empty.
-func Settle(ctx context.Context, client *RexClient, wt WorktreeInfo, opts SettleOptions) (SettleResult, error) {
-	res := SettleResult{Worktree: wt}
+func Settle(ctx context.Context, client *RexClient, wt WorktreeInfo, opts SettleOptions) (res SettleResult, err error) {
+	res = SettleResult{Worktree: wt}
 	if !wt.IsLinkedWorktree && !opts.Force {
 		res.Action = "skipped_main_checkout"
 		return res, nil
+	}
+	if !opts.DryRun {
+		unlock, lockErr := lockRepo(ctx, wt.CommonDir)
+		if lockErr != nil {
+			return res, lockErr
+		}
+		defer func() { err = errors.Join(err, unlock()) }()
 	}
 
 	sessions, err := client.ListSessions(ctx)
@@ -241,7 +266,8 @@ func Settle(ctx context.Context, client *RexClient, wt WorktreeInfo, opts Settle
 	if err != nil {
 		return res, err
 	}
-	if resolved.matchedSession == nil || resolved.matchedWindow == nil {
+	// A label alone can be stale, and --force overrides the guards below, not the tab's identity.
+	if resolved.matchedWindow == nil || !resolved.cwdVerified {
 		res.Action = "not_found"
 		return res, nil
 	}
@@ -377,6 +403,7 @@ func Status(ctx context.Context, client *RexClient, wt WorktreeInfo) (StatusResu
 type repoTargetResolution struct {
 	matchedSession  *SessionSummary
 	matchedWindow   *WindowView
+	cwdVerified     bool // an observed pane CWD, not only the label, ties matchedWindow to the worktree
 	newSessionLabel string
 	procCache       map[string]BlockProcess
 }
@@ -396,12 +423,20 @@ func resolveRepoTarget(ctx context.Context, client *RexClient, sessions []Sessio
 		}
 	}
 
-	var firstRepoSession *SessionSummary
-	for i := range sessions {
-		if !slices.Contains(candidateLabels, sessions[i].Label) {
+	checkouts := sync.OnceValues(func() ([]checkout, error) {
+		if wt.CommonDir == "" {
+			return nil, nil
+		}
+		return listCheckouts(ctx, client.Runner, wt.Root)
+	})
+
+	fallback := repoTargetResolution{newSessionLabel: newLabel}
+	var probeErr error
+	for _, session := range sessions {
+		if !slices.Contains(candidateLabels, session.Label) {
 			continue
 		}
-		view, err := client.InspectSession(ctx, sessions[i].SessionID)
+		view, err := client.InspectSession(ctx, session.SessionID)
 		if err != nil {
 			if cErr := contextErr(ctx, err); cErr != nil {
 				return repoTargetResolution{}, cErr
@@ -412,32 +447,44 @@ func resolveRepoTarget(ctx context.Context, client *RexClient, sessions []Sessio
 			return repoTargetResolution{}, err
 		}
 
-		win, repoMatch, procCache, err := inspectCandidateSession(ctx, client, view, wt)
+		candidate, err := inspectCandidateSession(ctx, client, view, wt, checkouts)
 		if err != nil {
 			return repoTargetResolution{}, err
 		}
-		if !repoMatch {
+		if probeErr == nil {
+			probeErr = candidate.probeErr
+		}
+		if !candidate.sameRepo {
 			continue
 		}
-		if win != nil {
-			sCopy := sessions[i]
-			return repoTargetResolution{
-				matchedSession:  &sCopy,
-				matchedWindow:   win,
-				newSessionLabel: newLabel,
-				procCache:       procCache,
-			}, nil
+		found := repoTargetResolution{
+			matchedSession:  &session,
+			matchedWindow:   candidate.window,
+			cwdVerified:     candidate.cwdVerified,
+			newSessionLabel: newLabel,
+			procCache:       candidate.procCache,
 		}
-		if firstRepoSession == nil {
-			sCopy := sessions[i]
-			firstRepoSession = &sCopy
+		if found.cwdVerified {
+			return found, nil
+		}
+		if fallback.matchedSession == nil || (fallback.matchedWindow == nil && found.matchedWindow != nil) {
+			fallback = found
 		}
 	}
 
-	return repoTargetResolution{
-		matchedSession:  firstRepoSession,
-		newSessionLabel: newLabel,
-	}, nil
+	// Without a verified tab, an unreadable pane could be the one being looked for.
+	if probeErr != nil {
+		return repoTargetResolution{}, probeErr
+	}
+	return fallback, nil
+}
+
+type candidateSession struct {
+	window      *WindowView
+	cwdVerified bool
+	sameRepo    bool
+	procCache   map[string]BlockProcess
+	probeErr    error // first pane probe failure; the absence of a match proves nothing while set
 }
 
 func inspectCandidateSession(
@@ -445,11 +492,12 @@ func inspectCandidateSession(
 	client *RexClient,
 	view SessionView,
 	wt WorktreeInfo,
-) (*WindowView, bool, map[string]BlockProcess, error) {
-	procCache := make(map[string]BlockProcess)
+	checkouts func() ([]checkout, error),
+) (candidateSession, error) {
+	res := candidateSession{sameRepo: true, procCache: make(map[string]BlockProcess)}
 	probed := make(map[string]bool)
 
-	probeBlocks := func(blockIDs []string) error {
+	probeBlocks := func(blockIDs ...string) error {
 		pending := make([]string, 0, len(blockIDs))
 		for _, bid := range blockIDs {
 			if bid != "" && !probed[bid] {
@@ -460,32 +508,33 @@ func inspectCandidateSession(
 		if len(pending) == 0 {
 			return ctx.Err()
 		}
-		procs, ok, err := fetchBlockProcesses(ctx, client, view.SessionID, pending)
+		procs, errs, err := fetchBlockProcesses(ctx, client, view.SessionID, pending)
 		if err != nil {
 			return err
 		}
 		for idx, bid := range pending {
-			if ok[idx] {
-				procCache[bid] = procs[idx]
+			if errs[idx] == nil {
+				res.procCache[bid] = procs[idx]
+			} else if res.probeErr == nil && !isRexResourceNotFound(errs[idx]) {
+				res.probeErr = errs[idx]
 			}
 		}
 		return nil
 	}
+	hasPaneInRoot := func(w WindowView) bool {
+		return slices.ContainsFunc(windowCWDs(w, res.procCache), func(cwd string) bool {
+			return pathWithinRoot(cwd, wt.Root)
+		})
+	}
+	verified := func(w *WindowView) (candidateSession, error) {
+		res.window, res.cwdVerified = w, true
+		return res, nil
+	}
 
-	windowMatchesRoot := func(w WindowView) (matched bool, observedCWDs int) {
-		for _, blk := range terminalBlocks(w) {
-			proc, exists := procCache[blk.BlockID]
-			if !exists {
-				continue
-			}
-			for _, candidate := range processCWDs(proc) {
-				observedCWDs++
-				if pathWithinRoot(candidate, wt.Root) {
-					return true, observedCWDs
-				}
-			}
-		}
-		return false, observedCWDs
+	var primaryIDs, allIDs []string
+	for _, w := range view.Windows {
+		primaryIDs = append(primaryIDs, firstTerminalBlockID(w))
+		allIDs = append(allIDs, terminalBlockIDs(w)...)
 	}
 
 	// Pass 1: Verify windows whose tab label matches wt.WindowLabel.
@@ -495,140 +544,138 @@ func inspectCandidateSession(
 		if w.Label != wt.WindowLabel {
 			continue
 		}
-		if wt.Root == "" {
-			return w, true, procCache, nil
-		}
-		blks := terminalBlocks(*w)
-		if len(blks) == 0 {
-			if unverifiedLabelWin == nil {
-				unverifiedLabelWin = w
+		for _, stage := range [][]string{{firstTerminalBlockID(*w)}, terminalBlockIDs(*w)} {
+			if err := probeBlocks(stage...); err != nil {
+				return candidateSession{}, err
 			}
+			if hasPaneInRoot(*w) {
+				return verified(w)
+			}
+		}
+		if unverifiedLabelWin != nil {
 			continue
 		}
-		if err := probeBlocks([]string{blks[0].BlockID}); err != nil {
-			return nil, false, nil, err
+		// The label still identifies the tab when its CWD is unreadable or outside every checkout.
+		if len(windowCWDs(*w, res.procCache)) == 0 {
+			unverifiedLabelWin = w
+			continue
 		}
-		if matched, _ := windowMatchesRoot(*w); matched {
-			return w, true, procCache, nil
+		known, err := checkouts()
+		if err != nil {
+			return candidateSession{}, err
 		}
-		if len(blks) > 1 {
-			restIDs := make([]string, 0, len(blks)-1)
-			for _, b := range blks[1:] {
-				restIDs = append(restIDs, b.BlockID)
-			}
-			if err := probeBlocks(restIDs); err != nil {
-				return nil, false, nil, err
-			}
-			if matched, _ := windowMatchesRoot(*w); matched {
-				return w, true, procCache, nil
-			}
-		}
-		if _, observed := windowMatchesRoot(*w); observed == 0 && unverifiedLabelWin == nil {
+		if len(known) > 0 && !claimedByOtherCheckout(*w, res.procCache, wt.Root, known) {
 			unverifiedLabelWin = w
 		}
 	}
 
-	// Pass 2: For linked worktrees whose branch changed mid-thread, probe remaining windows with bounded concurrency.
-	if wt.IsLinkedWorktree && wt.Root != "" {
-		primaryIDs := make([]string, 0, len(view.Windows))
-		for i := range view.Windows {
-			if bid := firstTerminalBlockID(view.Windows[i]); bid != "" {
-				primaryIDs = append(primaryIDs, bid)
-			}
-		}
-		if err := probeBlocks(primaryIDs); err != nil {
-			return nil, false, nil, err
+	// Pass 2: Match by CWD alone, since a branch can be switched or renamed after its tab was labelled.
+	// A shell can also be visiting from another checkout's tab, so skip windows another checkout claims.
+	for _, stage := range [][]string{primaryIDs, allIDs} {
+		if err := probeBlocks(stage...); err != nil {
+			return candidateSession{}, err
 		}
 		for i := range view.Windows {
-			if matched, _ := windowMatchesRoot(view.Windows[i]); matched {
-				return &view.Windows[i], true, procCache, nil
-			}
-		}
-
-		var secondaryIDs []string
-		for i := range view.Windows {
-			for _, blk := range terminalBlocks(view.Windows[i]) {
-				secondaryIDs = append(secondaryIDs, blk.BlockID)
-			}
-		}
-		if err := probeBlocks(secondaryIDs); err != nil {
-			return nil, false, nil, err
-		}
-		for i := range view.Windows {
-			if matched, _ := windowMatchesRoot(view.Windows[i]); matched {
-				return &view.Windows[i], true, procCache, nil
-			}
-		}
-	}
-
-	// Pass 3: Verify session CommonDir ownership to prevent basename collisions across distinct repositories.
-	if wt.CommonDir == "" || len(view.Windows) == 0 || client.Server != "" {
-		return unverifiedLabelWin, true, procCache, nil
-	}
-
-	if len(procCache) == 0 {
-		for i := range view.Windows {
-			if bid := firstTerminalBlockID(view.Windows[i]); bid != "" {
-				if err := probeBlocks([]string{bid}); err != nil {
-					return nil, false, nil, err
-				}
-				if len(procCache) > 0 {
-					break
-				}
-			}
-		}
-	}
-
-	wantCommon := canonicalPath(wt.CommonDir)
-	mainRoot := mainCheckoutFromCommonDir(wantCommon)
-	seenCWDs := make(map[string]bool)
-	for i := range view.Windows {
-		for _, blk := range terminalBlocks(view.Windows[i]) {
-			proc, exists := procCache[blk.BlockID]
-			if !exists {
+			w := &view.Windows[i]
+			if !hasPaneInRoot(*w) {
 				continue
 			}
-			for _, cwd := range processCWDs(proc) {
-				cleanCWD := canonicalPath(cwd)
-				if seenCWDs[cleanCWD] {
-					continue
-				}
-				seenCWDs[cleanCWD] = true
-				if mainRoot != "" && pathWithinRoot(cleanCWD, mainRoot) {
-					return unverifiedLabelWin, true, procCache, nil
-				}
-				gotCommon, gErr := ResolveCommonDir(ctx, client.Runner, cleanCWD)
-				if cErr := contextErr(ctx, gErr); cErr != nil {
-					return nil, false, nil, cErr
-				}
-				if gErr == nil {
-					if canonicalPath(gotCommon) == wantCommon {
-						return unverifiedLabelWin, true, procCache, nil
-					}
-					return nil, false, procCache, nil
-				}
+			if err := probeBlocks(terminalBlockIDs(*w)...); err != nil {
+				return candidateSession{}, err
+			}
+			known, err := checkouts()
+			if err != nil {
+				return candidateSession{}, err
+			}
+			if !claimedByOtherCheckout(*w, res.procCache, wt.Root, known) {
+				return verified(w)
 			}
 		}
 	}
 
-	return unverifiedLabelWin, true, procCache, nil
+	res.window = unverifiedLabelWin
+	if wt.CommonDir == "" || client.Server != "" {
+		return res, nil
+	}
+
+	// Pass 3: Reject the session if it belongs to a different repository with the same basename.
+	known, err := checkouts()
+	if err != nil {
+		return candidateSession{}, err
+	}
+	rival, err := hasRivalRepoPane(ctx, client.Runner, view, res.procCache, wt, known)
+	if err != nil {
+		return candidateSession{}, err
+	}
+	if rival {
+		res.window, res.sameRepo = nil, false
+	}
+	return res, nil
 }
 
+// claimedByOtherCheckout reports whether w carries another checkout's label or has a pane inside one.
+func claimedByOtherCheckout(w WindowView, procCache map[string]BlockProcess, root string, checkouts []checkout) bool {
+	for _, c := range checkouts {
+		if c.root != root && c.ownsLabel(w.Label) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(windowCWDs(w, procCache), func(cwd string) bool {
+		owner := checkoutContaining(checkouts, cwd)
+		return owner != "" && owner != root
+	})
+}
+
+// hasRivalRepoPane reports whether any pane sits in a different repository that would itself use this
+// session's label. A pane visiting an unrelated repository says nothing about who owns the session.
+func hasRivalRepoPane(
+	ctx context.Context,
+	runner Runner,
+	view SessionView,
+	procCache map[string]BlockProcess,
+	wt WorktreeInfo,
+	checkouts []checkout,
+) (bool, error) {
+	wantCommon := canonicalPath(wt.CommonDir)
+	seen := make(map[string]bool)
+	for _, w := range view.Windows {
+		for _, raw := range windowCWDs(w, procCache) {
+			cwd := canonicalPath(raw)
+			if seen[cwd] || checkoutContaining(checkouts, cwd) != "" {
+				continue
+			}
+			seen[cwd] = true
+			common, err := ResolveCommonDir(ctx, runner, cwd)
+			if cErr := contextErr(ctx, err); cErr != nil {
+				return false, cErr
+			}
+			if err != nil || common == wantCommon {
+				continue // outside any repository, or inside this one
+			}
+			other := WorktreeInfo{CommonDir: common, ProjectName: deriveProjectName(common, cwd)}
+			if slices.Contains(other.CandidateSessionLabels(), view.Label) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// fetchBlockProcesses probes blockIDs with bounded concurrency and returns one error slot per block.
 func fetchBlockProcesses(
 	ctx context.Context,
 	client *RexClient,
 	sessionID string,
 	blockIDs []string,
-) ([]BlockProcess, []bool, error) {
+) ([]BlockProcess, []error, error) {
 	results := make([]BlockProcess, len(blockIDs))
-	ok := make([]bool, len(blockIDs))
 	errs := make([]error, len(blockIDs))
 	sem := make(chan struct{}, maxBlockProbeConcurrency)
 
 	var wg sync.WaitGroup
-	for idx, bid := range blockIDs {
+	for i, blockID := range blockIDs {
 		wg.Add(1)
-		go func(i int, blockID string) {
+		go func() {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -637,15 +684,8 @@ func fetchBlockProcesses(
 				return
 			}
 			defer func() { <-sem }()
-
-			proc, err := client.GetBlockProcess(ctx, sessionID, blockID)
-			if err != nil {
-				errs[i] = err
-				return
-			}
-			results[i] = proc
-			ok[i] = true
-		}(idx, bid)
+			results[i], errs[i] = client.GetBlockProcess(ctx, sessionID, blockID)
+		}()
 	}
 	wg.Wait()
 
@@ -654,10 +694,7 @@ func fetchBlockProcesses(
 			return nil, nil, cErr
 		}
 	}
-	if cErr := ctx.Err(); cErr != nil {
-		return nil, nil, cErr
-	}
-	return results, ok, nil
+	return results, errs, nil
 }
 
 func inspectWindowBlocks(
@@ -761,6 +798,15 @@ func terminalBlocks(w WindowView) []BlockView {
 	return blocks
 }
 
+func terminalBlockIDs(w WindowView) []string {
+	blocks := terminalBlocks(w)
+	ids := make([]string, len(blocks))
+	for i, blk := range blocks {
+		ids[i] = blk.BlockID
+	}
+	return ids
+}
+
 func firstTerminalBlockID(w WindowView) string {
 	blocks := terminalBlocks(w)
 	if w.FocusedBlockID != "" {
@@ -774,6 +820,16 @@ func firstTerminalBlockID(w WindowView) string {
 		return blocks[0].BlockID
 	}
 	return ""
+}
+
+func windowCWDs(w WindowView, procCache map[string]BlockProcess) []string {
+	var cwds []string
+	for _, blk := range terminalBlocks(w) {
+		if proc, ok := procCache[blk.BlockID]; ok {
+			cwds = append(cwds, processCWDs(proc)...)
+		}
+	}
+	return cwds
 }
 
 func processCWDs(proc BlockProcess) []string {
@@ -797,7 +853,14 @@ func pathWithinRoot(candidate, root string) bool {
 }
 
 func busyForegroundProcess(proc BlockProcess, allowlist []string) (string, bool) {
-	if proc.Foreground == nil || isIdleRootShell(proc) {
+	if proc.Foreground == nil {
+		// Rex omits a foreground process it cannot read, so only a recorded exit proves the pane idle.
+		if proc.Child == nil && proc.LastExit != nil {
+			return "", false
+		}
+		return unknownForeground, true
+	}
+	if isIdleRootShell(proc) {
 		return "", false
 	}
 	if isAllowedForeground(*proc.Foreground, allowlist) {
@@ -807,9 +870,6 @@ func busyForegroundProcess(proc BlockProcess, allowlist []string) (string, bool)
 }
 
 func isIdleRootShell(proc BlockProcess) bool {
-	if proc.Foreground == nil {
-		return true
-	}
 	fg := *proc.Foreground
 	if strings.TrimSpace(fg.Script) != "" {
 		return false
@@ -821,15 +881,14 @@ func isIdleRootShell(proc BlockProcess) bool {
 		return false
 	}
 	if proc.Child == nil {
-		return len(proc.Ancestors) == 0
+		return false
 	}
 	if fg.PID == proc.Child.PID {
 		return true
 	}
-	if isLoginProcess(*proc.Child) {
-		return len(proc.Ancestors) == 0 || (len(proc.Ancestors) == 1 && proc.Ancestors[0].PID == proc.Child.PID)
-	}
-	return false
+	// Rex omits ancestors when the chain is too deep or has an exited member, so an empty list may hide a
+	// nested shell.
+	return isLoginProcess(*proc.Child) && len(proc.Ancestors) == 1 && proc.Ancestors[0].PID == proc.Child.PID
 }
 
 func isAllowedForeground(fg ProcEntry, allowlist []string) bool {

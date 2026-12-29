@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ErrNotGitRepo indicates the target working directory is not inside a Git repository.
@@ -20,6 +21,10 @@ var ErrNotGitRepo = errors.New("not inside a git repository")
 type Runner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }
+
+// pipeDrainGrace bounds how long Run waits, after the child exits or is killed, for descendants
+// (such as ssh under `rex -S`) that still hold the inherited output pipes.
+const pipeDrainGrace = time.Second
 
 // ExecRunner invokes real OS subprocesses via os/exec.
 type ExecRunner struct{}
@@ -31,6 +36,7 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 	resolved, env := resolveExecutableAndEnv(name)
 	cmd := exec.CommandContext(ctx, resolved, args...)
 	cmd.Env = env
+	cmd.WaitDelay = pipeDrainGrace
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -233,15 +239,45 @@ func ResolveCommonDir(ctx context.Context, r Runner, cwd string) (string, error)
 	return resolveGitPath(absCwd, lines[0]), nil
 }
 
-func mainCheckoutFromCommonDir(commonDir string) string {
-	if strings.TrimSpace(commonDir) == "" {
-		return ""
+// checkout is one entry of `git worktree list`: the main checkout or a linked worktree.
+type checkout struct {
+	root   string
+	branch string // empty on a detached HEAD
+}
+
+func (c checkout) ownsLabel(label string) bool {
+	if c.branch != "" {
+		return label == c.branch
 	}
-	c := canonicalPath(commonDir)
-	if filepath.Base(c) == ".git" {
-		return filepath.Dir(c)
+	return strings.HasPrefix(label, "wt:"+filepath.Base(c.root))
+}
+
+func listCheckouts(ctx context.Context, r Runner, root string) ([]checkout, error) {
+	out, err := r.Run(ctx, "git", "-C", root, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, fmt.Errorf("git worktree list in %s: %w", root, err)
 	}
-	return ""
+	var checkouts []checkout
+	for _, line := range splitNonEmptyLines(string(out)) {
+		if path, ok := strings.CutPrefix(line, "worktree "); ok {
+			checkouts = append(checkouts, checkout{root: canonicalPath(path)})
+		} else if ref, ok := strings.CutPrefix(line, "branch "); ok && len(checkouts) > 0 {
+			checkouts[len(checkouts)-1].branch = strings.TrimPrefix(ref, "refs/heads/")
+		}
+	}
+	return checkouts, nil
+}
+
+// checkoutContaining returns the root of the innermost checkout holding path, or "". Worktrees can
+// nest inside one another, so the first containing root is not necessarily the owner.
+func checkoutContaining(checkouts []checkout, path string) string {
+	owner := ""
+	for _, c := range checkouts {
+		if len(c.root) > len(owner) && pathWithinRoot(path, c.root) {
+			owner = c.root
+		}
+	}
+	return owner
 }
 
 func resolveGitPath(baseDir, raw string) string {

@@ -103,7 +103,7 @@ func runOpen(args []string, stdout, stderr io.Writer, runner bridge.Runner) int 
 	client := &bridge.RexClient{
 		Runner:    runner,
 		Server:    strings.TrimSpace(*server),
-		Autostart: !*noAutostart,
+		Autostart: !*noAutostart && !*dryRun,
 	}
 
 	res, err := bridge.Open(ctx, client, wt, bridge.OpenOptions{
@@ -257,11 +257,20 @@ func runPatchUEK(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	if fs.NArg() != 1 {
+	target := fs.Arg(0)
+	if fs.NArg() > 0 {
+		// flag stops at the first operand; the documented form puts --json after it.
+		if err := fs.Parse(fs.Args()[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return 2
+		}
+	}
+	if target == "" || fs.NArg() != 0 {
 		writeln(stderr, "t3-rex patch-uek: expected exactly one ELF binary path")
 		return 2
 	}
-	target := fs.Arg(0)
 	trimmed, err := bridge.PatchELFForUEK(target)
 	if err != nil {
 		writef(stderr, "t3-rex patch-uek: %v\n", err)
