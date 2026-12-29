@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go test (race)
+        run: go test -race -count=1 ./...
+
+      - name: Embedded self-test
+        run: go run ./cmd/t3-rex --self-test
+
+      - name: Shell script syntax check
+        run: bash -n hub/bootstrap-linux-hub.sh macos/t3-hub-tunnel.sh scripts/build-dist.sh
+
+      - name: Cross-compile static dist binaries
+        run: ./scripts/build-dist.sh

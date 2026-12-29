@@ -1,0 +1,14 @@
+# Build outputs
+/dist/
+/bin/
+/t3-rex
+*.exe
+*.test
+*.out
+coverage.txt
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
