@@ -227,7 +227,11 @@ func ResolveCommonDir(ctx context.Context, r Runner, cwd string) (string, error)
 	if strings.TrimSpace(cwd) == "" {
 		return "", errors.New("empty cwd")
 	}
-	absCwd := canonicalPath(cwd)
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute cwd %q: %w", cwd, err)
+	}
+	absCwd = canonicalPath(absCwd)
 	out, err := r.Run(ctx, "git", "-C", absCwd, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return "", fmt.Errorf("git rev-parse --git-common-dir in %s: %w", absCwd, err)
@@ -249,7 +253,8 @@ func (c checkout) ownsLabel(label string) bool {
 	if c.branch != "" {
 		return label == c.branch
 	}
-	return strings.HasPrefix(label, "wt:"+filepath.Base(c.root))
+	prefix := "wt:" + filepath.Base(c.root)
+	return label == prefix || strings.HasPrefix(label, prefix+":")
 }
 
 func listCheckouts(ctx context.Context, r Runner, root string) ([]checkout, error) {

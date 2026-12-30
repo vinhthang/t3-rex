@@ -442,3 +442,68 @@ func TestSettle_ShellIsIdleOnlyWhenProvenRoot(t *testing.T) {
 		})
 	}
 }
+
+func TestCWDMatch_DetachedHeadPrefixDoesNotCollide(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	repo := newRepo(t, filepath.Join(tmp, "org", "api"))
+	wtPrefixDir := filepath.Join(tmp, "wt", "wt-api")
+	wtLongerDir := filepath.Join(tmp, "wt", "wt-api-2")
+	runGit(t, repo, "worktree", "add", "--detach", wtPrefixDir)
+	runGit(t, repo, "worktree", "add", "--detach", wtLongerDir)
+	wtPrefix := resolve(t, wtPrefixDir)
+	wtLongerDetached := resolve(t, wtLongerDir)
+
+	// Switch wt-api-2 onto a branch so lookup must fall back from its stale detached label to CWD matching.
+	runGit(t, wtLongerDir, "checkout", "-b", "feat/two")
+	wtLonger := resolve(t, wtLongerDir)
+
+	cases := []struct {
+		name    string
+		label   string
+		claimed bool
+	}{
+		{"own detached label sharing prefix with sibling worktree", wtLongerDetached.WindowLabel, false},
+		{"sibling detached label with sha still claims its own tab", wtPrefix.WindowLabel, true},
+		{"sibling detached label without sha still claims its own tab", "wt:" + filepath.Base(wtPrefix.Root), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			win := &fakeWindow{id: "window:x", label: tc.label, blocks: []fakeBlock{idleShell("b1", wtLonger.Root)}}
+			wantOpen := "focused_window"
+			wantSettle := "closed_window_and_session"
+			if tc.claimed {
+				wantOpen = "created_window"
+				wantSettle = "not_found"
+			}
+			if res, err := open(t, apiSession(win), wtLonger); err != nil || res.Action != wantOpen {
+				t.Fatalf("Open(label=%q) = %q, %v; want %q", tc.label, res.Action, err, wantOpen)
+			}
+			if res, err := settle(t, apiSession(win), wtLonger, bridge.SettleOptions{}); err != nil || res.Action != wantSettle {
+				t.Fatalf("Settle(label=%q) = %q, %v; want %q", tc.label, res.Action, err, wantSettle)
+			}
+		})
+	}
+}
+
+func TestResolveCommonDir_ResolvesRelativePath(t *testing.T) {
+	tmp := t.TempDir()
+	repo := newRepo(t, filepath.Join(tmp, "org", "api"))
+	sub := filepath.Join(repo, "nested", "pkg")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := resolve(t, repo).CommonDir
+
+	t.Chdir(repo)
+	for _, rel := range []string{".", filepath.Join("nested", "pkg")} {
+		got, err := bridge.ResolveCommonDir(t.Context(), bridge.ExecRunner{}, rel)
+		if err != nil {
+			t.Fatalf("ResolveCommonDir(%q): %v", rel, err)
+		}
+		if !filepath.IsAbs(got) || got != want {
+			t.Fatalf("ResolveCommonDir(%q) = %q, want absolute %q", rel, got, want)
+		}
+	}
+}
